@@ -123,13 +123,10 @@ class TestDirtyPriceOnCouponDate:
     def test_closed_form_annual_bund_style(self):
         """
         Annual bond, ACT/ACT ICMA, 2% coupon, 1.5% YTM, 3 periods remaining.
-
-        C=20, y=0.015, n=3, F=1000
-        PV_coupons = 20 * (1 - 1.015^-3) / 0.015 = 57.7005...
-        PV_principal = 1000 / 1.015^3             = 956.3173...
-        Price = 1014.0178...
+        Settlement on coupon date → closed form applies.
+        P = 20*(1-1.015^-3)/0.015 + 1000*1.015^-3 = 1014.0178...
         """
-        expected = _closed_form(1000, 0.02, 0.015, 1, 3)   # = 1014.0178...
+        expected = _closed_form(1000, 0.02, 0.015, 1, 3)
 
         spec = BondSpec(
             face_value=Decimal("1000"), coupon_rate=Decimal("0.02"),
@@ -137,9 +134,12 @@ class TestDirtyPriceOnCouponDate:
             coupon_frequency=1, day_count="ACT/ACT ICMA",
             business_day_convention="UNADJUSTED", calendar="NONE",
         )
-        settlement = date(2022, 6, 15)   # 3 years remaining.
+        settlement = date(2022, 6, 15)
         flows = build_schedule(spec)
-        dp = dirty_price(flows, settlement, _ctx(settlement, "0.015", freq=1), spec.day_count)
+        dp = dirty_price(flows, settlement, _ctx(settlement, "0.015", freq=1),
+                         spec.day_count,
+                         coupon_frequency=spec.coupon_frequency,
+                         issue_date=spec.issue_date)
         assert abs(float(dp) - expected) < 0.001
 
 
@@ -321,3 +321,90 @@ class TestMidPeriodProperties:
         clean = dp - ai
         assert dp > clean
         assert ai > Decimal("0")
+
+
+# ---------------------------------------------------------------------------
+# ICMA first-period correctness
+# ---------------------------------------------------------------------------
+
+class TestICMAFirstPeriod:
+    """Verify ICMA pricing is correct when settlement is in the first coupon period."""
+
+    def _spec(self) -> BondSpec:
+        # Par bond at 4%: coupon rate == YTM → clean price = 1000 on coupon dates.
+        return BondSpec(
+            face_value=Decimal("1000"), coupon_rate=Decimal("0.04"),
+            issue_date=date(2024, 1, 15), maturity_date=date(2029, 1, 15),
+            coupon_frequency=2, day_count="ACT/ACT ICMA",
+            business_day_convention="UNADJUSTED", calendar="NONE",
+        )
+
+    def test_dirty_price_at_par_on_issue_date(self):
+        """On issue date, clean = dirty = 1000 at par yield."""
+        spec = self._spec()
+        settlement = date(2024, 1, 15)
+        ctx = ValuationContext(settlement_date=settlement, yield_value=Decimal("0.04"), compounding_frequency=2)
+        flows = build_schedule(spec)
+        dp = dirty_price(flows, settlement, ctx, spec.day_count,
+                         coupon_frequency=spec.coupon_frequency,
+                         issue_date=spec.issue_date)
+        assert abs(dp - Decimal("1000")) < Decimal("0.01"), f"Got {dp}"
+
+    def test_dirty_price_increases_day_by_day(self):
+        """At constant yield, dirty price must rise smoothly day by day within a period."""
+        import datetime as _dt
+        spec = self._spec()
+        flows = build_schedule(spec)
+        prev_dp = None
+        d = date(2024, 1, 15)
+        while d < date(2024, 7, 14):
+            ctx = ValuationContext(settlement_date=d, yield_value=Decimal("0.04"), compounding_frequency=2)
+            dp = float(dirty_price(flows, d, ctx, spec.day_count,
+                                   coupon_frequency=spec.coupon_frequency,
+                                   issue_date=spec.issue_date))
+            if prev_dp is not None:
+                assert dp > prev_dp, f"Dirty price decreased: {prev_dp:.6f} → {dp:.6f} at {d}"
+            prev_dp = dp
+            d = _dt.date(d.year, d.month, d.day) + _dt.timedelta(days=10)
+
+    def test_dirty_price_drops_on_coupon_payment(self):
+        """
+        Dirty price just before coupon must exceed dirty price just after
+        by approximately the coupon amount (~20 for this bond).
+        """
+        spec = self._spec()
+        flows = build_schedule(spec)
+        from datetime import timedelta
+        day_before  = date(2024, 7, 14)
+        coupon_date = date(2024, 7, 15)
+        ctx_b = ValuationContext(settlement_date=day_before,  yield_value=Decimal("0.04"), compounding_frequency=2)
+        ctx_c = ValuationContext(settlement_date=coupon_date, yield_value=Decimal("0.04"), compounding_frequency=2)
+        dp_before = dirty_price(flows, day_before,  ctx_b, spec.day_count,
+                                coupon_frequency=spec.coupon_frequency, issue_date=spec.issue_date)
+        dp_on     = dirty_price(flows, coupon_date, ctx_c, spec.day_count,
+                                coupon_frequency=spec.coupon_frequency, issue_date=spec.issue_date)
+        drop = dp_before - dp_on
+        # Drop ≈ 1 coupon = 1000 × 0.04 / 2 = 20.
+        assert Decimal("18") < drop < Decimal("22"), f"Coupon drop was {drop}, expected ~20"
+
+    def test_first_period_dirty_price_sanity(self):
+        """
+        91 days into the first 182-day period at par yield:
+          AI = 1000 × 0.04 × 91/(182×2) = 10.0
+          clean ≈ 1000  →  dirty ≈ 1010.
+        Old buggy engine returned ~1095 for this case.
+        """
+        from yieldforge.accrued import compute_accrued
+        spec = self._spec()
+        settlement = date(2024, 4, 15)   # 91 days after issue.
+        ctx = ValuationContext(settlement_date=settlement, yield_value=Decimal("0.04"), compounding_frequency=2)
+        flows = build_schedule(spec)
+        dp = dirty_price(flows, settlement, ctx, spec.day_count,
+                         coupon_frequency=spec.coupon_frequency,
+                         issue_date=spec.issue_date)
+        ai = compute_accrued(spec, settlement).accrued_interest
+        assert abs(ai - Decimal("10")) < Decimal("0.1"), f"AI={ai}, expected ~10"
+        assert Decimal("1005") < dp < Decimal("1015"), (
+            f"Dirty price {dp} not in expected range (1005, 1015). "
+            "Old bug would give ~1095."
+        )

@@ -140,6 +140,43 @@ def _check_bond(spec: BondSpec) -> list[ValidationError]:
                 ),
                 field="first_coupon_date",
             ))
+    else:
+        # Implicit-stub detection: if issue_date does not fall exactly on
+        # the back-generated coupon grid (within 1 day), the first coupon
+        # period is a stub and must be declared explicitly via first_coupon_date.
+        # Silently paying a full coupon for a short first period overpays by
+        # up to one full coupon; silently prorating would be less visible than
+        # an explicit stub declaration.
+        from yieldforge.schedule import _add_months
+        from dateutil.relativedelta import relativedelta
+        period_months = 12 // spec.coupon_frequency
+        # First back-generated date = maturity stepped back to the last
+        # regular coupon before issue.  Approximate by working backward
+        # from maturity until we pass issue_date.
+        d = spec.maturity_date
+        first_grid: date | None = None
+        for _ in range(1200):  # Safety limit: 100 years at monthly frequency.
+            d = spec.maturity_date + relativedelta(months=-(period_months * (_ + 1)))
+            if d <= spec.issue_date:
+                # d is before issue: the previous step was the first grid date.
+                prev_d = spec.maturity_date + relativedelta(months=-(period_months * _))
+                first_grid = prev_d
+                break
+        if first_grid is not None:
+            # The regular date one full period before first_grid.
+            prev_regular = first_grid + relativedelta(months=-period_months)
+            # issue_date should equal prev_regular (± 1 day for month-end clamping).
+            if abs((spec.issue_date - prev_regular).days) > 1:
+                errors.append(ValidationError(
+                    error_code="IMPLICIT_STUB_REQUIRES_FIRST_COUPON_DATE",
+                    message=(
+                        f"issue_date ({spec.issue_date}) does not fall on the regular "
+                        f"coupon grid (nearest grid date before issue: {prev_regular}). "
+                        "This creates an implicit stub period. Set first_coupon_date "
+                        "explicitly so the stub coupon is prorated correctly."
+                    ),
+                    field="first_coupon_date",
+                ))
 
     # last_coupon_date, if set, must be after issue and before maturity.
     if spec.last_coupon_date is not None:

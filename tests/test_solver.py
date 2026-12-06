@@ -100,8 +100,12 @@ class TestRoundTrip:
         ctx = _ctx(settlement, "0.035")
         flows = build_schedule(spec)
         ai = compute_accrued(spec, settlement).accrued_interest
-        dp, _ = yield_to_price(flows, settlement, ctx, spec.day_count, ai)
-        solved = price_to_yield(flows, settlement, dp, ctx, spec.day_count)
+        dp, _ = yield_to_price(flows, settlement, ctx, spec.day_count, ai,
+                                coupon_frequency=spec.coupon_frequency,
+                                issue_date=spec.issue_date)
+        solved = price_to_yield(flows, settlement, dp, ctx, spec.day_count,
+                                coupon_frequency=spec.coupon_frequency,
+                                issue_date=spec.issue_date)
         assert abs(solved - Decimal("0.035")) < ROUND_TRIP_TOL
 
     def test_round_trip_zero_coupon(self):

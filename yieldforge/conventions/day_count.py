@@ -5,12 +5,16 @@ Design notes
 * Strategy pattern: each convention is a separate class implementing the
   DayCountBase protocol.  Adding a new convention is adding one class;
   no existing code is touched.
-* All methods are pure functions of their date inputs.  No state.
-* The public entry point is ``day_count_fraction(convention, start, end, ...)``
-  which dispatches to the right class.  Callers never instantiate calculators
-  directly.
-* Dates are stdlib ``datetime.date``.  No timezone handling needed; bond
-  conventions operate on calendar dates only.
+* All methods return a year fraction — the fraction of a calendar year
+  represented by the period [start, end).  This contract is uniform across
+  all conventions; callers should never need to rescale by frequency.
+* ACT/ACT ICMA: DCF = actual_days / (period_days × freq).
+  The caller supplies ref_start, ref_end (the full coupon period) and freq
+  (coupons per year).  Without freq the formula would return a period
+  fraction rather than a year fraction, overstating accrued interest by a
+  factor of freq.
+* The public entry point is day_count_fraction(...) which dispatches to the
+  right class.  Callers never instantiate calculators directly.
 
 Conventions implemented
 -----------------------
@@ -23,14 +27,13 @@ ACT/365       – fixed 365-day year, common in GBP markets.
 
 from __future__ import annotations
 
-import calendar
 from datetime import date
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
 
 # ---------------------------------------------------------------------------
-# Protocol (structural interface for all calculators)
+# Protocol
 # ---------------------------------------------------------------------------
 
 @runtime_checkable
@@ -43,18 +46,23 @@ class DayCountBase(Protocol):
         end: date,
         ref_start: date | None = None,
         ref_end: date | None = None,
+        freq: int | None = None,
     ) -> Decimal:
-        """Return the day-count fraction for the period [start, end).
+        """Return the year fraction for the period [start, end).
 
         Parameters
         ----------
         start:
             Period start date (inclusive).
         end:
-            Period end date (exclusive in most conventions).
+            Period end date.
         ref_start, ref_end:
-            Reference period start/end required by ACT/ACT ICMA to define
-            the quasi-coupon period.  Ignored by other conventions.
+            Reference coupon period.  Required by ACT/ACT ICMA; ignored by
+            fixed-denominator conventions.
+        freq:
+            Coupon frequency (payments per year).  Required by ACT/ACT ICMA
+            to convert the period fraction to a year fraction.  Ignored by
+            other conventions.
         """
         ...
 
@@ -64,22 +72,18 @@ class DayCountBase(Protocol):
 # ---------------------------------------------------------------------------
 
 class ActActICMA:
-    """ACT/ACT ICMA day-count fraction.
+    """ACT/ACT ICMA year fraction.
 
     Formula
     -------
-    DCF = Actual days in [start, end) / (Actual days in reference coupon period
-           × coupon frequency)
+    DCF = actual_days / (period_days × freq)
 
-    The reference coupon period is [ref_start, ref_end).  Callers must supply
-    ref_start and ref_end for this convention; they are the unadjusted coupon
-    dates bracketing the sub-period.
+    where period_days = (ref_end − ref_start).days and freq is the number
+    of coupon payments per year.
 
-    For a stub period that spans two reference periods the fraction is split
-    into sub-fractions summed across both periods (ICMA's quasi-coupon
-    approach), but that decomposition is handled by AccruedInterest and
-    PricingCore, not here.  This class computes the fraction for a single
-    reference period.
+    This returns a true year fraction.  For a 182-day semi-annual period
+    with 91 days elapsed, DCF = 91 / (182 × 2) = 0.25, giving accrued
+    interest = face × annual_rate × 0.25 = one quarter of the annual coupon.
     """
 
     def fraction(
@@ -88,10 +92,16 @@ class ActActICMA:
         end: date,
         ref_start: date | None = None,
         ref_end: date | None = None,
+        freq: int | None = None,
     ) -> Decimal:
         if ref_start is None or ref_end is None:
             raise ValueError(
                 "ACT/ACT ICMA requires ref_start and ref_end (the coupon period)."
+            )
+        if freq is None:
+            raise ValueError(
+                "ACT/ACT ICMA requires freq (coupon frequency) to produce a "
+                "year fraction.  Pass freq=1 for annual, freq=2 for semi-annual, etc."
             )
         actual_days = Decimal((end - start).days)
         period_days = Decimal((ref_end - ref_start).days)
@@ -99,7 +109,7 @@ class ActActICMA:
             raise ValueError(
                 f"Reference period has zero length: {ref_start} to {ref_end}."
             )
-        return actual_days / period_days
+        return actual_days / (period_days * Decimal(freq))
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +125,7 @@ class Act360:
         end: date,
         ref_start: date | None = None,
         ref_end: date | None = None,
+        freq: int | None = None,
     ) -> Decimal:
         actual_days = Decimal((end - start).days)
         return actual_days / Decimal(360)
@@ -133,6 +144,7 @@ class Act365:
         end: date,
         ref_start: date | None = None,
         ref_end: date | None = None,
+        freq: int | None = None,
     ) -> Decimal:
         actual_days = Decimal((end - start).days)
         return actual_days / Decimal(365)
@@ -147,9 +159,6 @@ class Thirty360US:
 
     Rules (ISDA 2006 Section 4.16(f))
     ----------------------------------
-    Let D1, M1, Y1 = day, month, year of start.
-    Let D2, M2, Y2 = day, month, year of end.
-
     1. If D1 = 31, set D1 = 30.
     2. If D2 = 31 AND D1 = 30, set D2 = 30.
 
@@ -163,6 +172,7 @@ class Thirty360US:
         end: date,
         ref_start: date | None = None,
         ref_end: date | None = None,
+        freq: int | None = None,
     ) -> Decimal:
         y1, m1, d1 = start.year, start.month, start.day
         y2, m2, d2 = end.year, end.month, end.day
@@ -198,6 +208,7 @@ class Thirty360E:
         end: date,
         ref_start: date | None = None,
         ref_end: date | None = None,
+        freq: int | None = None,
     ) -> Decimal:
         y1, m1, d1 = start.year, start.month, start.day
         y2, m2, d2 = end.year, end.month, end.day
@@ -212,7 +223,7 @@ class Thirty360E:
 
 
 # ---------------------------------------------------------------------------
-# Registry and public dispatch function
+# Registry and public dispatch
 # ---------------------------------------------------------------------------
 
 _REGISTRY: dict[str, DayCountBase] = {
@@ -230,27 +241,31 @@ def day_count_fraction(
     end: date,
     ref_start: date | None = None,
     ref_end: date | None = None,
+    freq: int | None = None,
 ) -> Decimal:
-    """Compute the day-count fraction for *convention* over [start, end).
+    """Compute the year fraction for *convention* over [start, end).
 
     Parameters
     ----------
     convention:
-        Name of the day-count convention (must be in SUPPORTED_CONVENTIONS).
+        Name of the day-count convention.
     start, end:
         Period start (inclusive) and end dates.
     ref_start, ref_end:
-        Reference coupon period required by ACT/ACT ICMA.
+        Reference coupon period.  Required for ACT/ACT ICMA.
+    freq:
+        Coupon frequency.  Required for ACT/ACT ICMA to yield a year fraction.
 
     Returns
     -------
     Decimal
-        The day-count fraction as an exact Decimal.
+        Year fraction as an exact Decimal.
 
     Raises
     ------
     ValueError
-        If *convention* is not recognised or *end* < *start*.
+        If the convention is not recognised, end < start, or required
+        arguments are missing for ACT/ACT ICMA.
     """
     if end < start:
         raise ValueError(f"end ({end}) must be >= start ({start}).")
@@ -261,7 +276,7 @@ def day_count_fraction(
             f"Unknown day-count convention '{convention}'. "
             f"Supported: {supported}."
         )
-    return calculator.fraction(start, end, ref_start, ref_end)
+    return calculator.fraction(start, end, ref_start, ref_end, freq)
 
 
 def supported_conventions() -> list[str]:

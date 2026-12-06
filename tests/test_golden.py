@@ -172,7 +172,9 @@ class TestGoldenBundAnnual:
             settlement_date=g["settlement"], yield_value=g["ytm"],
             compounding_frequency=g["freq"],
         )
-        dp = dirty_price(flows, g["settlement"], ctx, spec.day_count)
+        dp = dirty_price(flows, g["settlement"], ctx, spec.day_count,
+                         coupon_frequency=spec.coupon_frequency,
+                         issue_date=spec.issue_date)
         assert abs(dp - g["expected_dirty"]) < Decimal("0.01"), (
             f"Expected {g['expected_dirty']}, got {dp}"
         )
@@ -186,8 +188,12 @@ class TestGoldenBundAnnual:
             compounding_frequency=g["freq"]
         )
         ai = compute_accrued(spec, g["settlement"]).accrued_interest
-        dp, _ = yield_to_price(flows, g["settlement"], ctx, spec.day_count, ai)
-        solved = price_to_yield(flows, g["settlement"], dp, ctx, spec.day_count)
+        dp, _ = yield_to_price(flows, g["settlement"], ctx, spec.day_count, ai,
+                                coupon_frequency=spec.coupon_frequency,
+                                issue_date=spec.issue_date)
+        solved = price_to_yield(flows, g["settlement"], dp, ctx, spec.day_count,
+                                coupon_frequency=spec.coupon_frequency,
+                                issue_date=spec.issue_date)
         assert abs(solved - g["ytm"]) < Decimal("1e-8")
 
     def test_accrued_zero_on_coupon_date(self):

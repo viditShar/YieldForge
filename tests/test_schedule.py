@@ -168,36 +168,53 @@ class TestLongFirstStub:
 # ---------------------------------------------------------------------------
 
 class TestImplicitStub:
-    """Issue 2022-02-15, maturity 2027-06-15, no first_coupon_date.
-    Back-generated grid: Jun 15 / Dec 15.  First grid date = Jun 15 2022.
-    Issue is 4 months before that → implicit short first accrual period.
-    Schedule must have no duplicate dates and all coupons ≥ 0.
+    """An off-grid issue date without first_coupon_date must be rejected
+    by the validator (implicit stubs are ambiguous).
     """
 
     def _implicit_spec(self) -> BondSpec:
-        return _semi(issue=date(2022, 2, 15), maturity=date(2027, 6, 15))
+        return BondSpec(
+            face_value=Decimal("1000"), coupon_rate=Decimal("0.05"),
+            issue_date=date(2022, 2, 15), maturity_date=date(2027, 6, 15),
+            coupon_frequency=2, day_count="30/360 US",
+            business_day_convention="UNADJUSTED", calendar="NONE",
+        )
 
-    def test_no_duplicate_dates(self):
-        flows = build_schedule(self._implicit_spec())
-        dates = [cf.payment_date for cf in flows]
-        assert len(dates) == len(set(dates))
-
-    def test_all_coupons_positive(self):
-        flows = build_schedule(self._implicit_spec())
-        for cf in flows:
-            assert cf.coupon_amount >= Decimal(0)
-
-    def test_first_payment_on_first_grid_date(self):
-        """First flow lands on the first back-generated date (Jun 15 2022)."""
-        flows = build_schedule(self._implicit_spec())
-        assert flows[0].payment_date == date(2022, 6, 15)
-
-    def test_accrual_bracket_starts_at_issue(self):
-        """For the implicit stub, prev_coupon in the bracket should be issue_date."""
+    def test_validator_rejects_implicit_stub(self):
+        """Off-grid issue date without first_coupon_date → IMPLICIT_STUB error."""
+        from datetime import date as _date
+        from decimal import Decimal as _Decimal
+        from yieldforge.models.context import ValuationContext
+        from yieldforge.validator import validate
         spec = self._implicit_spec()
-        # Settlement mid-way between issue and first coupon.
-        bracket = prev_next_coupon(spec, date(2022, 4, 1))
-        assert bracket.prev_coupon == spec.issue_date
+        ctx = ValuationContext(
+            settlement_date=date(2022, 4, 1),
+            yield_value=Decimal("0.05"),
+            compounding_frequency=2,
+        )
+        errors = validate(spec, ctx)
+        codes = [e.error_code for e in errors]
+        assert "IMPLICIT_STUB_REQUIRES_FIRST_COUPON_DATE" in codes
+
+    def test_on_grid_issue_date_no_error(self):
+        """Issue date that falls exactly on the coupon grid needs no first_coupon_date."""
+        from yieldforge.models.context import ValuationContext
+        from yieldforge.validator import validate
+        spec = BondSpec(
+            face_value=Decimal("1000"), coupon_rate=Decimal("0.05"),
+            issue_date=date(2021, 12, 15),  # Exactly 1 period before Jun 15.
+            maturity_date=date(2027, 6, 15),
+            coupon_frequency=2, day_count="30/360 US",
+            business_day_convention="UNADJUSTED", calendar="NONE",
+        )
+        ctx = ValuationContext(
+            settlement_date=date(2022, 4, 1),
+            yield_value=Decimal("0.05"),
+            compounding_frequency=2,
+        )
+        errors = validate(spec, ctx)
+        codes = [e.error_code for e in errors]
+        assert "IMPLICIT_STUB_REQUIRES_FIRST_COUPON_DATE" not in codes
 
 
 # ---------------------------------------------------------------------------

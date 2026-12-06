@@ -101,14 +101,21 @@ def _stub_coupon_amount(
     """Coupon amount for a stub period using the quasi-coupon DCF (ICMA 251).
 
     stub_coupon = face × (coupon_rate / freq) × DCF(stub) / DCF(full_period)
+
+    For ACT/ACT ICMA both DCF calls return year fractions
+    (actual / (period_days × freq)), so the ratio eliminates the freq factor
+    and gives the correct period-fraction scaling.  For fixed-denominator
+    conventions the ratio of two year fractions gives the same result.
     """
     dcf_stub = day_count_fraction(
         spec.day_count, stub_start, stub_end,
         ref_start=ref_start, ref_end=ref_end,
+        freq=spec.coupon_frequency,
     )
     dcf_full = day_count_fraction(
         spec.day_count, ref_start, ref_end,
         ref_start=ref_start, ref_end=ref_end,
+        freq=spec.coupon_frequency,
     )
     if dcf_full == Decimal(0):
         raise ValueError("Full coupon period has zero length.")

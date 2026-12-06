@@ -76,22 +76,22 @@ def compute_accrued(spec: BondSpec, settlement: date) -> AccruedResult:
     bracket = prev_next_coupon(spec, settlement)
 
     # Day-count fraction from last coupon to settlement.
-    # For ACT/ACT ICMA, ref_start and ref_end define the full coupon period.
+    # For ACT/ACT ICMA: DCF = actual / (period_days × freq), a year fraction.
+    # For other conventions: DCF = actual / basis, also a year fraction.
+    # In both cases: AI = face × annual_coupon_rate × DCF.
+    #
+    # ACT/ACT ICMA example (semi-annual, 91/182 days into period):
+    #   DCF = 91 / (182 × 2) = 0.25
+    #   AI  = 1000 × 0.04 × 0.25 = 10  ✓  (= one quarter of annual coupon)
     dcf = day_count_fraction(
         convention=spec.day_count,
         start=bracket.prev_coupon_unadj,
         end=settlement,
         ref_start=bracket.prev_coupon_unadj,
         ref_end=bracket.next_coupon_unadj,
+        freq=spec.coupon_frequency,
     )
 
-    # Accrued = face × annual_coupon_rate × DCF (over a full period fraction).
-    # Note: for a periodic bond the periodic rate is coupon_rate / frequency,
-    # but DCF already captures exactly one period's worth at dcf=1, so we
-    # multiply by the annual rate and the full-period DCF gives the correct
-    # periodic accrued.  For fixed-denominator conventions this gives:
-    #   AI = face × (coupon_rate / freq) × (actual_days / period_basis)
-    # which is the standard street formula.
     accrued = spec.face_value * spec.coupon_rate * dcf
 
     return AccruedResult(

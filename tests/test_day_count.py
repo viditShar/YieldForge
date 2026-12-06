@@ -19,35 +19,61 @@ from yieldforge.conventions.day_count import day_count_fraction, supported_conve
 
 class TestActActICMA:
     def test_full_semi_annual_period(self):
-        """A full 6-month period should give exactly 0.5 years."""
-        # Jan 15 → Jul 15 in a non-leap year: 181 days / 181 days * 1 = 1
-        # but as a year fraction relative to a 2-period year: 181/(181*2) = 0.5
-        # We test the raw fraction (1 period) = 1.0, and callers divide by freq.
+        """A full 6-month semi-annual period: DCF = 1/(2) = 0.5 years."""
         start = date(2022, 1, 15)
         end   = date(2022, 7, 15)
         dcf = day_count_fraction("ACT/ACT ICMA", start, end,
-                                 ref_start=start, ref_end=end)
-        assert dcf == Decimal("1")
+                                 ref_start=start, ref_end=end, freq=2)
+        assert dcf == Decimal("0.5")
 
-    def test_partial_period(self):
-        """90 days into a 181-day period."""
+    def test_half_period_semi_annual(self):
+        """90 days into a 181-day semi-annual period: 90/(181×2) years."""
         start  = date(2022, 1, 15)
         end    = date(2022, 4, 15)   # 90 days from Jan 15.
         ref_e  = date(2022, 7, 15)   # Full period end.
         dcf = day_count_fraction("ACT/ACT ICMA", start, end,
-                                 ref_start=start, ref_end=ref_e)
-        expected = Decimal(90) / Decimal(181)
+                                 ref_start=start, ref_end=ref_e, freq=2)
+        expected = Decimal(90) / (Decimal(181) * 2)
         assert abs(dcf - expected) < Decimal("1e-15")
+
+    def test_full_annual_period(self):
+        """A full annual period: DCF = 365/(365×1) = 1.0 year."""
+        start = date(2022, 6, 15)
+        end   = date(2023, 6, 15)
+        dcf = day_count_fraction("ACT/ACT ICMA", start, end,
+                                 ref_start=start, ref_end=end, freq=1)
+        assert dcf == Decimal("1")
 
     def test_requires_ref_dates(self):
         with pytest.raises(ValueError, match="ref_start"):
-            day_count_fraction("ACT/ACT ICMA", date(2022, 1, 1), date(2022, 7, 1))
+            day_count_fraction("ACT/ACT ICMA", date(2022, 1, 1), date(2022, 7, 1), freq=2)
+
+    def test_requires_freq(self):
+        with pytest.raises(ValueError, match="freq"):
+            day_count_fraction("ACT/ACT ICMA", date(2022, 1, 1), date(2022, 7, 1),
+                               ref_start=date(2022, 1, 1), ref_end=date(2022, 7, 1))
 
     def test_zero_days(self):
         d = date(2022, 6, 15)
         dcf = day_count_fraction("ACT/ACT ICMA", d, d,
-                                 ref_start=date(2022, 1, 15), ref_end=date(2022, 7, 15))
+                                 ref_start=date(2022, 1, 15), ref_end=date(2022, 7, 15), freq=2)
         assert dcf == Decimal("0")
+
+    def test_accrued_mid_period_semi_annual(self):
+        """
+        Hand check: 4% semi-annual, 1000 face, 91/182 days into period.
+        AI = 1000 × 0.04 × 91/(182×2) = 1000 × 0.04 × 0.25 = 10.0
+        """
+        dcf = day_count_fraction(
+            "ACT/ACT ICMA",
+            start=date(2024, 1, 15), end=date(2024, 4, 15),
+            ref_start=date(2024, 1, 15), ref_end=date(2024, 7, 15),
+            freq=2,
+        )
+        # 91 days / (182 × 2) = 0.25 years
+        assert abs(dcf - Decimal("91") / (Decimal("182") * 2)) < Decimal("1e-15")
+        ai = Decimal("1000") * Decimal("0.04") * dcf
+        assert abs(ai - Decimal("10")) < Decimal("0.001")
 
 
 # ---------------------------------------------------------------------------

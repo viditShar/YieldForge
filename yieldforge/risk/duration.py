@@ -1,29 +1,10 @@
 """Duration and DV01 calculations.
 
-Design notes
-------------
-* All calculations call PricingCore directly — no re-implementation of
-  discounting.  Macaulay duration accumulates time-weighted present values;
-  modified duration is Macaulay / (1 + y/m); DV01 is ModDur × DirtyPrice × 0.0001.
-* DV01 is expressed per 100 face value.  Use scale_dv01_to_notional() to
-  convert to a position notional.
-* The bump-and-reprice DV01 (±1 bp) is exposed as dv01_bump() for cross-checking
-  in tests; it is not the primary production function.
+All calculations call PricingCore directly — no re-implementation of discounting.
 
-Macaulay duration
------------------
-  Mac_D = Σ [ t_i × PV(CF_i) ] / Dirty_Price
-
-  where t_i is the year fraction from settlement to cash flow i.
-
-Modified duration
------------------
-  Mod_D = Mac_D / (1 + y / m)    (periodic compounding)
-  Mod_D = Mac_D                   (continuous compounding, since d/dy of e^-yt = -t)
-
-DV01 (Dollar Value of 01)
--------------------------
-  DV01 = Mod_D × Dirty_Price × 0.0001   (per 100 face)
+Macaulay duration:  Mac_D = Σ [ t_i × PV(CF_i) ] / Dirty_Price
+Modified duration:  Mod_D = Mac_D / (1 + y/m)   (continuous: Mod_D = Mac_D)
+DV01:               DV01  = Mod_D × Dirty_Price × 0.0001   (per 100 face)
 """
 
 from __future__ import annotations
@@ -33,18 +14,21 @@ from datetime import date
 from decimal import Decimal
 from typing import Sequence
 
-from yieldforge.conventions.day_count import day_count_fraction
 from yieldforge.models.cashflow import CashFlow
 from yieldforge.models.context import ValuationContext
-from yieldforge.pricing.core import dirty_price, _discount_factor_flat, _year_fraction
+from yieldforge.pricing.core import (
+    dirty_price,
+    _build_icma_time_map,
+    _discount_factor_flat,
+    _year_fraction,
+)
 
 
 @dataclass(frozen=True, slots=True)
 class DurationResult:
-    """Container for duration and DV01 results."""
-    macaulay_duration: Decimal    # In years.
-    modified_duration: Decimal    # Dimensionless (% change in price per 1 unit yield change).
-    dv01_per_100_face: Decimal    # $ change per bp per 100 face.
+    macaulay_duration: Decimal
+    modified_duration: Decimal
+    dv01_per_100_face: Decimal
 
 
 def compute_duration(
@@ -53,25 +37,15 @@ def compute_duration(
     context: ValuationContext,
     bond_day_count: str,
     coupon_brackets: list[tuple[date, date]] | None = None,
+    coupon_frequency: int | None = None,
+    issue_date: date | None = None,
 ) -> DurationResult:
     """Compute Macaulay duration, modified duration, and DV01.
 
     Parameters
     ----------
-    flows:
-        Cash-flow schedule (future flows only; past flows are ignored).
-    settlement:
-        Pricing settlement date.
-    context:
-        Must have yield_value set (flat-yield mode).
-    bond_day_count:
-        Bond's day-count convention.
-    coupon_brackets:
-        Required for ACT/ACT ICMA.
-
-    Returns
-    -------
-    DurationResult
+    coupon_frequency, issue_date:
+        Required when bond_day_count is ACT/ACT ICMA.
     """
     if not context.is_flat_yield:
         raise ValueError("Duration requires a flat yield (yield_value) context.")
@@ -80,10 +54,20 @@ def compute_duration(
     freq = context.compounding_frequency
     convention = context.day_count_override or bond_day_count
 
-    dp = float(dirty_price(flows, settlement, context, bond_day_count, coupon_brackets))
-
+    dp = float(dirty_price(
+        flows, settlement, context, bond_day_count,
+        coupon_brackets, coupon_frequency, issue_date,
+    ))
     if dp == 0.0:
         raise ValueError("Dirty price is zero; duration is undefined.")
+
+    # Pre-compute ICMA time map if needed.
+    if convention == "ACT/ACT ICMA":
+        if coupon_frequency is None or issue_date is None:
+            raise ValueError("ACT/ACT ICMA requires coupon_frequency and issue_date.")
+        time_map = _build_icma_time_map(flows, settlement, coupon_frequency, issue_date)
+    else:
+        time_map = {}
 
     weighted_time = 0.0
 
@@ -91,31 +75,18 @@ def compute_duration(
         if cf.payment_date <= settlement:
             continue
 
-        if coupon_brackets is not None:
-            prev_c, next_c = coupon_brackets[idx]
+        if convention == "ACT/ACT ICMA":
+            t = time_map[cf.payment_date]
         else:
-            prev_c = next_c = None
+            prev_c, next_c = (coupon_brackets[idx] if coupon_brackets else (None, None))
+            t = _year_fraction(settlement, cf.payment_date, convention, prev_c, next_c)
 
-        t = _year_fraction(settlement, cf.payment_date, convention, prev_c, next_c)
         df = _discount_factor_flat(ytm, t, freq)
         pv_cf = float(cf.total_amount) * df
         weighted_time += t * pv_cf
 
     macaulay = weighted_time / dp
-
-    # Modified duration.
-    if freq is None:
-        # Continuous compounding: Mod_D = Mac_D.
-        modified = macaulay
-    else:
-        modified = macaulay / (1.0 + ytm / freq)
-
-    # DV01 per 100 face.
-    # dirty_price is in face-value units; normalise to per-100.
-    # Assuming face_value is embedded in flow amounts, we express DV01
-    # as a dollar amount on a 100-unit face:
-    face_scalar = 100.0 / dp * dp  # Simplifies to 100 scale applied via face.
-    # Standard: DV01 = ModDur × DirtyPrice × 0.0001
+    modified = macaulay if freq is None else macaulay / (1.0 + ytm / freq)
     dv01 = modified * dp * 0.0001
 
     return DurationResult(
@@ -132,16 +103,10 @@ def dv01_bump(
     bond_day_count: str,
     coupon_brackets: list[tuple[date, date]] | None = None,
     bump_bp: float = 1.0,
+    coupon_frequency: int | None = None,
+    issue_date: date | None = None,
 ) -> Decimal:
-    """DV01 computed by bumping the yield by ±1 bp and repricing.
-
-    This is the finite-difference cross-check used in tests.
-
-    Returns
-    -------
-    Decimal
-        (P(y - Δy) - P(y + Δy)) / 2  where Δy = bump_bp / 10_000.
-    """
+    """DV01 by central-difference bump-and-reprice.  Returns change per 1 bp."""
     if not context.is_flat_yield:
         raise ValueError("dv01_bump requires a flat yield context.")
 
@@ -157,29 +122,12 @@ def dv01_bump(
             day_count_override=context.day_count_override,
         )
 
-    p_up = float(dirty_price(flows, settlement, ctx_at(ytm + bump), bond_day_count, coupon_brackets))
-    p_dn = float(dirty_price(flows, settlement, ctx_at(ytm - bump), bond_day_count, coupon_brackets))
-    # Central difference gives price change for bump_bp basis points.
-    # Normalise to change per 1 bp to make this directly comparable to
-    # DV01 = ModDur × Price × 0.0001 regardless of bump size.
-    dv01 = (p_dn - p_up) / (2.0 * bump_bp)
-
-    return Decimal(str(round(dv01, 8)))
+    p_up = float(dirty_price(flows, settlement, ctx_at(ytm + bump), bond_day_count,
+                              coupon_brackets, coupon_frequency, issue_date))
+    p_dn = float(dirty_price(flows, settlement, ctx_at(ytm - bump), bond_day_count,
+                              coupon_brackets, coupon_frequency, issue_date))
+    return Decimal(str(round((p_dn - p_up) / (2.0 * bump_bp), 8)))
 
 
 def scale_dv01_to_notional(dv01_per_100: Decimal, notional: Decimal) -> Decimal:
-    """Scale a per-100-face DV01 to a position notional.
-
-    Parameters
-    ----------
-    dv01_per_100:
-        DV01 per 100 face value.
-    notional:
-        The face-value notional of the position.
-
-    Returns
-    -------
-    Decimal
-        DV01 for the full position.
-    """
     return dv01_per_100 * notional / Decimal("100")
