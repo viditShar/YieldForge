@@ -1,30 +1,28 @@
 """PricingCore – the single discounting function for the entire engine.
 
-Design notes
-------------
-* Every pricing-related output (dirty price, clean price, duration, convexity)
-  is derived by calling this one function.  Nothing re-implements discounting.
+Every pricing-related output is derived by calling this one function.
 
-ACT/ACT ICMA year fractions
-----------------------------
-Time from settlement to each future cash flow is accumulated period by period
-(ISMA Rule 251):
+ICMA year fractions (ISMA Rule 251)
+----------------------------------
+Time from settlement to each future cash flow is accumulated period by period.
 
-  t(flow_0) = dcf_period_first / freq
-            = (actual_days_to_first_future_coupon / period_days) / freq
+For a settlement inside the FIRST coupon period, the reference period is
+the regular grid period, not the stub:
 
-  t(flow_k) = t(flow_0) + k / freq    for k = 1, 2, 3, …
+  Short stub (issue after regular_prev):
+    dcf_period_first = (first_coupon − settlement) / (first_coupon − regular_prev)
 
-where period_days is the length of the coupon period that contains settlement,
-and freq is the bond's coupon frequency from BondSpec.
+  Long stub (issue before regular_prev, spans two reference periods):
+    piece A: [settlement, regular_prev]  ref = [regular_prev − 6m, regular_prev]
+    piece B: full
+    dcf_period_first = days_A / ref_A_days + 1
 
-prev_coupon for the first period falls back to issue_date when settlement is
-in the first coupon period (before any payment has been made).  Using
-settlement itself as the fallback (the previous bug) would force dcf_first = 1
-and make dirty price independent of how far into the first period we are.
+  t_first = dcf_period_first / freq
+  t(flow_k) = t_first + k / freq
 
-For non-ICMA conventions the year fraction is computed directly from the
-day-count formula applied to [settlement, payment_date].
+The regular reference period is passed in as first_ref_period=(regular_prev,
+first_coupon) by callers that know the schedule (the api.price facade
+derives it via schedule.stub_ref_period).
 
 Compounding
 -----------
@@ -38,6 +36,8 @@ import math
 from datetime import date
 from decimal import Decimal
 from typing import Sequence
+
+from dateutil.relativedelta import relativedelta
 
 from yieldforge.conventions.day_count import day_count_fraction
 from yieldforge.models.cashflow import CashFlow
@@ -83,7 +83,6 @@ def _year_fraction(
     prev_coupon_date: date | None,
     next_coupon_date: date | None,
 ) -> float:
-    """Year fraction from settlement to payment_date for non-ICMA conventions."""
     dcf = day_count_fraction(
         convention=convention,
         start=settlement,
@@ -98,43 +97,61 @@ def _year_fraction(
 # ICMA time map
 # ---------------------------------------------------------------------------
 
+def _icma_first_period_fraction(
+    settlement: date,
+    first_ref_period: tuple[date, date],
+    period_months: int,
+) -> float:
+    """Period fraction (in [0, 2]) from settlement to first coupon.
+
+    first_ref_period = (regular_prev, first_coupon).  Splits a long stub
+    across two reference periods per ICMA Rule 251 §4.
+    """
+    regular_prev, first_coupon = first_ref_period
+
+    ref_b_days = (first_coupon - regular_prev).days
+    ref_a_start = regular_prev + relativedelta(months=-period_months)
+    ref_a_days = (regular_prev - ref_a_start).days
+
+    if settlement >= regular_prev:
+        # In the final piece: [settlement, first_coupon] / ref B.
+        days = (first_coupon - settlement).days
+        return days / ref_b_days if ref_b_days else 0.0
+    else:
+        # In piece A + full piece B.
+        days_a = (regular_prev - settlement).days
+        return days_a / ref_a_days + 1.0 if ref_a_days else 0.0
+
+
 def _build_icma_time_map(
     flows: Sequence[CashFlow],
     settlement: date,
     freq: int,
     issue_date: date,
+    first_ref_period: tuple[date, date] | None = None,
 ) -> dict[date, float]:
     """Pre-compute ICMA year fractions from settlement to each future flow.
 
-    For ACT/ACT ICMA, time is accumulated period by period (ISMA Rule 251):
-
-      t(flow_0) = dcf_period_first / freq
-      t(flow_k) = t(flow_0) + k / freq    (k full periods after flow_0)
-
-    dcf_period_first = actual_days / period_days  (a value in [0, 1]).
-
     Parameters
     ----------
-    flows:
-        Ordered cash-flow schedule.
-    settlement:
-        Pricing date.
     freq:
-        Coupon frequency from BondSpec.  Never inferred from period lengths.
+        Coupon frequency from BondSpec.  Never inferred.
     issue_date:
-        Bond issue date.  Used as prev_coupon when settlement falls before
-        the first payment (i.e. in the first coupon period of a new issue).
+        Fallback prev_coupon when no past flow exists (first period).
+    first_ref_period:
+        (regular_prev, first_coupon) for stub bonds, from
+        schedule.stub_ref_period.  When given and settlement is in the
+        first coupon period, the fraction is computed against the regular
+        reference period (short stub) or split across two pieces (long stub).
     """
     all_dates = [cf.payment_date for cf in flows]
 
-    # Last payment date on or before settlement.
-    # Fall back to issue_date (not settlement) for new issues.
+    # Last payment date on or before settlement; fallback issue_date.
     prev_coupon: date = issue_date
     for d in all_dates:
         if d <= settlement:
             prev_coupon = d
 
-    # First payment date strictly after settlement.
     next_coupon: date | None = None
     for d in all_dates:
         if d > settlement:
@@ -144,12 +161,23 @@ def _build_icma_time_map(
     if next_coupon is None:
         return {cf.payment_date: 0.0 for cf in flows}
 
-    # Period fraction for the first (possibly partial) period: in [0, 1].
-    actual_days = (next_coupon - settlement).days
-    period_days = (next_coupon - prev_coupon).days
-    dcf_period_first = actual_days / period_days if period_days > 0 else 0.0
+    # --- First-period fraction ---
+    if (
+        first_ref_period is not None
+        and prev_coupon == issue_date
+        and abs((issue_date - first_ref_period[0]).days) > 1
+    ):
+        # Explicit stub: use the regular reference period.
+        period_months = 12 // freq
+        dcf_period_first = _icma_first_period_fraction(
+            settlement, first_ref_period, period_months
+        )
+    else:
+        # Regular first period: [prev_coupon, next_coupon] is a regular grid period.
+        period_days = (next_coupon - prev_coupon).days
+        actual_days = (next_coupon - settlement).days
+        dcf_period_first = actual_days / period_days if period_days > 0 else 0.0
 
-    # Year fraction to first future flow.
     t_first = dcf_period_first / freq
 
     t_map: dict[date, float] = {}
@@ -181,50 +209,28 @@ def dirty_price(
     coupon_brackets: list[tuple[date, date]] | None = None,
     coupon_frequency: int | None = None,
     issue_date: date | None = None,
+    first_ref_period: tuple[date, date] | None = None,
 ) -> Decimal:
     """Compute the dirty (full) price as the present value of all cash flows.
 
     Parameters
     ----------
-    flows:
-        Ordered list of CashFlow objects from ScheduleBuilder.
-    settlement:
-        Pricing date (cash flows on or before settlement are excluded).
-    context:
-        ValuationContext carrying the yield or curve and compounding convention.
-    bond_day_count:
-        The effective day-count convention (may be overridden by context).
-    coupon_brackets:
-        Not needed for ICMA (time map is built automatically).  For other
-        conventions, optionally supply (prev, next) unadjusted coupon dates
-        per flow.
-    coupon_frequency:
-        Required for ACT/ACT ICMA.  Taken from BondSpec.coupon_frequency.
-        Raises ValueError if None and convention is ICMA.
-    issue_date:
-        Required for ACT/ACT ICMA to handle the first coupon period correctly.
-        Raises ValueError if None and convention is ICMA.
-
-    Returns
-    -------
-    Decimal
-        Dirty price in the same currency units as face value.
+    coupon_frequency, issue_date, first_ref_period:
+        Required for ACT/ACT ICMA.  Prefer the api.price facade, which
+        derives all of them from the BondSpec.
     """
     convention = context.day_count_override or bond_day_count
     freq = context.compounding_frequency
 
     if convention == "ACT/ACT ICMA":
-        if coupon_frequency is None:
+        if coupon_frequency is None or issue_date is None:
             raise ValueError(
-                "dirty_price requires coupon_frequency for ACT/ACT ICMA. "
-                "Pass spec.coupon_frequency."
+                "dirty_price requires coupon_frequency and issue_date for "
+                "ACT/ACT ICMA.  Use yieldforge.api.price to avoid wiring them by hand."
             )
-        if issue_date is None:
-            raise ValueError(
-                "dirty_price requires issue_date for ACT/ACT ICMA. "
-                "Pass spec.issue_date."
-            )
-        time_map = _build_icma_time_map(flows, settlement, coupon_frequency, issue_date)
+        time_map = _build_icma_time_map(
+            flows, settlement, coupon_frequency, issue_date, first_ref_period
+        )
     else:
         time_map = {}
 
@@ -237,10 +243,7 @@ def dirty_price(
         if convention == "ACT/ACT ICMA":
             t = time_map[cf.payment_date]
         else:
-            if coupon_brackets is not None:
-                prev_c, next_c = coupon_brackets[idx]
-            else:
-                prev_c = next_c = None
+            prev_c, next_c = (coupon_brackets[idx] if coupon_brackets else (None, None))
             t = _year_fraction(settlement, cf.payment_date, convention, prev_c, next_c)
 
         if context.is_flat_yield:

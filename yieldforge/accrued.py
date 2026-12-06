@@ -30,7 +30,7 @@ from decimal import Decimal
 
 from yieldforge.conventions.day_count import day_count_fraction
 from yieldforge.models.bond import BondSpec
-from yieldforge.schedule import prev_next_coupon
+from yieldforge.schedule import first_stub_accrual_year_fraction, prev_next_coupon
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,22 +75,27 @@ def compute_accrued(spec: BondSpec, settlement: date) -> AccruedResult:
     """
     bracket = prev_next_coupon(spec, settlement)
 
-    # Day-count fraction from last coupon to settlement.
-    # For ACT/ACT ICMA: DCF = actual / (period_days × freq), a year fraction.
-    # For other conventions: DCF = actual / basis, also a year fraction.
-    # In both cases: AI = face × annual_coupon_rate × DCF.
+    # Day-count fraction from last coupon (or issue) to settlement.
     #
-    # ACT/ACT ICMA example (semi-annual, 91/182 days into period):
-    #   DCF = 91 / (182 × 2) = 0.25
-    #   AI  = 1000 × 0.04 × 0.25 = 10  ✓  (= one quarter of annual coupon)
-    dcf = day_count_fraction(
-        convention=spec.day_count,
-        start=bracket.prev_coupon_unadj,
-        end=settlement,
-        ref_start=bracket.prev_coupon_unadj,
-        ref_end=bracket.next_coupon_unadj,
-        freq=spec.coupon_frequency,
-    )
+    # If settlement is in the FIRST coupon period, accrual runs from
+    # issue_date and — for ICMA — uses the regular reference period (short
+    # stub) or a two-piece split (long stub).  This is handled by
+    # first_stub_accrual_year_fraction, which is shared with the pricer.
+    if (
+        bracket.prev_coupon_unadj == spec.issue_date
+        and settlement > spec.issue_date
+        and spec.day_count == "ACT/ACT ICMA"
+    ):
+        dcf = first_stub_accrual_year_fraction(spec, settlement)
+    else:
+        dcf = day_count_fraction(
+            convention=spec.day_count,
+            start=bracket.prev_coupon_unadj,
+            end=settlement,
+            ref_start=bracket.icma_ref_start,
+            ref_end=bracket.icma_ref_end,
+            freq=spec.coupon_frequency,
+        )
 
     accrued = spec.face_value * spec.coupon_rate * dcf
 

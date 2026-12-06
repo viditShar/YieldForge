@@ -49,19 +49,17 @@ def price_to_yield(
     coupon_brackets: list[tuple[date, date]] | None = None,
     coupon_frequency: int | None = None,
     issue_date: date | None = None,
+    first_ref_period: tuple[date, date] | None = None,
 ) -> Decimal:
     """Find the YTM that produces *target_dirty* when discounted.
 
     Parameters
     ----------
-    coupon_frequency, issue_date:
-        Required for ACT/ACT ICMA bonds; pass spec.coupon_frequency and
-        spec.issue_date.
+    coupon_frequency, issue_date, first_ref_period:
+        Required for ACT/ACT ICMA bonds; prefer the api facade.
     """
     target = float(target_dirty)
 
-    # Sanity guard: catch prices that are clearly impossible (> 1.5× undiscounted
-    # sum).  The 1.5× factor allows negative-yield bonds where DF > 1.
     max_possible = sum(
         float(cf.total_amount) for cf in flows if cf.payment_date > settlement
     )
@@ -75,7 +73,7 @@ def price_to_yield(
         ctx = _make_context(context_template, ytm)
         return float(dirty_price(
             flows, settlement, ctx, bond_day_count,
-            coupon_brackets, coupon_frequency, issue_date,
+            coupon_brackets, coupon_frequency, issue_date, first_ref_period,
         ))
 
     def objective(ytm: float) -> float:
@@ -112,17 +110,12 @@ def yield_to_price(
     coupon_brackets: list[tuple[date, date]] | None = None,
     coupon_frequency: int | None = None,
     issue_date: date | None = None,
+    first_ref_period: tuple[date, date] | None = None,
 ) -> tuple[Decimal, Decimal]:
-    """Compute dirty and clean price for a given YTM context.
-
-    Parameters
-    ----------
-    coupon_frequency, issue_date:
-        Required for ACT/ACT ICMA bonds.
-    """
+    """Compute dirty and clean price for a given YTM context."""
     dp = dirty_price(
         flows, settlement, context, bond_day_count,
-        coupon_brackets, coupon_frequency, issue_date,
+        coupon_brackets, coupon_frequency, issue_date, first_ref_period,
     )
     cp = dp - accrued_interest
     return dp, cp

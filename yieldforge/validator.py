@@ -147,24 +147,12 @@ def _check_bond(spec: BondSpec) -> list[ValidationError]:
         # Silently paying a full coupon for a short first period overpays by
         # up to one full coupon; silently prorating would be less visible than
         # an explicit stub declaration.
-        from yieldforge.schedule import _add_months
-        from dateutil.relativedelta import relativedelta
-        period_months = 12 // spec.coupon_frequency
-        # First back-generated date = maturity stepped back to the last
-        # regular coupon before issue.  Approximate by working backward
-        # from maturity until we pass issue_date.
-        d = spec.maturity_date
-        first_grid: date | None = None
-        for _ in range(1200):  # Safety limit: 100 years at monthly frequency.
-            d = spec.maturity_date + relativedelta(months=-(period_months * (_ + 1)))
-            if d <= spec.issue_date:
-                # d is before issue: the previous step was the first grid date.
-                prev_d = spec.maturity_date + relativedelta(months=-(period_months * _))
-                first_grid = prev_d
-                break
-        if first_grid is not None:
+        from yieldforge.schedule import _add_months, _generate_raw_dates
+        raw_dates = _generate_raw_dates(spec)
+        if raw_dates:
+            first_grid = raw_dates[0]  # First regular coupon date on the grid.
             # The regular date one full period before first_grid.
-            prev_regular = first_grid + relativedelta(months=-period_months)
+            prev_regular = _add_months(first_grid, -spec.coupon_period_months)
             # issue_date should equal prev_regular (± 1 day for month-end clamping).
             if abs((spec.issue_date - prev_regular).days) > 1:
                 errors.append(ValidationError(

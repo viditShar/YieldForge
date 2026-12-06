@@ -39,13 +39,14 @@ def compute_duration(
     coupon_brackets: list[tuple[date, date]] | None = None,
     coupon_frequency: int | None = None,
     issue_date: date | None = None,
+    first_ref_period: tuple[date, date] | None = None,
 ) -> DurationResult:
     """Compute Macaulay duration, modified duration, and DV01.
 
     Parameters
     ----------
-    coupon_frequency, issue_date:
-        Required when bond_day_count is ACT/ACT ICMA.
+    coupon_frequency, issue_date, first_ref_period:
+        Required when bond_day_count is ACT/ACT ICMA; prefer the api facade.
     """
     if not context.is_flat_yield:
         raise ValueError("Duration requires a flat yield (yield_value) context.")
@@ -56,7 +57,7 @@ def compute_duration(
 
     dp = float(dirty_price(
         flows, settlement, context, bond_day_count,
-        coupon_brackets, coupon_frequency, issue_date,
+        coupon_brackets, coupon_frequency, issue_date, first_ref_period,
     ))
     if dp == 0.0:
         raise ValueError("Dirty price is zero; duration is undefined.")
@@ -65,7 +66,9 @@ def compute_duration(
     if convention == "ACT/ACT ICMA":
         if coupon_frequency is None or issue_date is None:
             raise ValueError("ACT/ACT ICMA requires coupon_frequency and issue_date.")
-        time_map = _build_icma_time_map(flows, settlement, coupon_frequency, issue_date)
+        time_map = _build_icma_time_map(
+            flows, settlement, coupon_frequency, issue_date, first_ref_period
+        )
     else:
         time_map = {}
 
@@ -105,6 +108,7 @@ def dv01_bump(
     bump_bp: float = 1.0,
     coupon_frequency: int | None = None,
     issue_date: date | None = None,
+    first_ref_period: tuple[date, date] | None = None,
 ) -> Decimal:
     """DV01 by central-difference bump-and-reprice.  Returns change per 1 bp."""
     if not context.is_flat_yield:
@@ -122,10 +126,10 @@ def dv01_bump(
             day_count_override=context.day_count_override,
         )
 
-    p_up = float(dirty_price(flows, settlement, ctx_at(ytm + bump), bond_day_count,
-                              coupon_brackets, coupon_frequency, issue_date))
-    p_dn = float(dirty_price(flows, settlement, ctx_at(ytm - bump), bond_day_count,
-                              coupon_brackets, coupon_frequency, issue_date))
+    kw = dict(coupon_frequency=coupon_frequency, issue_date=issue_date,
+              first_ref_period=first_ref_period)
+    p_up = float(dirty_price(flows, settlement, ctx_at(ytm + bump), bond_day_count, coupon_brackets, **kw))
+    p_dn = float(dirty_price(flows, settlement, ctx_at(ytm - bump), bond_day_count, coupon_brackets, **kw))
     return Decimal(str(round((p_dn - p_up) / (2.0 * bump_bp), 8)))
 
 

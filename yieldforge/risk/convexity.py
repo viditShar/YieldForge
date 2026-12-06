@@ -36,13 +36,14 @@ def compute_convexity(
     coupon_brackets: list[tuple[date, date]] | None = None,
     coupon_frequency: int | None = None,
     issue_date: date | None = None,
+    first_ref_period: tuple[date, date] | None = None,
 ) -> ConvexityResult:
     """Compute annualised convexity analytically.
 
     Parameters
     ----------
-    coupon_frequency, issue_date:
-        Required when bond_day_count is ACT/ACT ICMA.
+    coupon_frequency, issue_date, first_ref_period:
+        Required when bond_day_count is ACT/ACT ICMA; prefer the api facade.
     """
     if not context.is_flat_yield:
         raise ValueError("Convexity requires a flat yield (yield_value) context.")
@@ -53,7 +54,7 @@ def compute_convexity(
 
     dp = float(dirty_price(
         flows, settlement, context, bond_day_count,
-        coupon_brackets, coupon_frequency, issue_date,
+        coupon_brackets, coupon_frequency, issue_date, first_ref_period,
     ))
     if dp == 0.0:
         raise ValueError("Dirty price is zero; convexity is undefined.")
@@ -61,7 +62,9 @@ def compute_convexity(
     if convention == "ACT/ACT ICMA":
         if coupon_frequency is None or issue_date is None:
             raise ValueError("ACT/ACT ICMA requires coupon_frequency and issue_date.")
-        time_map = _build_icma_time_map(flows, settlement, coupon_frequency, issue_date)
+        time_map = _build_icma_time_map(
+            flows, settlement, coupon_frequency, issue_date, first_ref_period
+        )
     else:
         time_map = {}
 
@@ -105,6 +108,7 @@ def bump_convexity(
     bump_bp: float = 100.0,
     coupon_frequency: int | None = None,
     issue_date: date | None = None,
+    first_ref_period: tuple[date, date] | None = None,
 ) -> Decimal:
     """Finite-difference convexity: (P_up + P_dn − 2P) / (P × Δy²)."""
     if not context.is_flat_yield:
@@ -122,7 +126,8 @@ def bump_convexity(
             day_count_override=context.day_count_override,
         )
 
-    kw = dict(coupon_frequency=coupon_frequency, issue_date=issue_date)
+    kw = dict(coupon_frequency=coupon_frequency, issue_date=issue_date,
+              first_ref_period=first_ref_period)
     p_mid = float(dirty_price(flows, settlement, context,       bond_day_count, coupon_brackets, **kw))
     p_up  = float(dirty_price(flows, settlement, ctx_at(ytm+bump), bond_day_count, coupon_brackets, **kw))
     p_dn  = float(dirty_price(flows, settlement, ctx_at(ytm-bump), bond_day_count, coupon_brackets, **kw))

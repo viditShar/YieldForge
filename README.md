@@ -56,14 +56,9 @@ python -m pytest tests/ -v
 ```python
 from datetime import date
 from decimal import Decimal
+from yieldforge.api import price, solve_yield, risk_measures
 from yieldforge.models.bond import BondSpec
 from yieldforge.models.context import ValuationContext
-from yieldforge.schedule import build_schedule
-from yieldforge.accrued import compute_accrued
-from yieldforge.pricing.core import dirty_price
-from yieldforge.pricing.solver import yield_to_price, price_to_yield
-from yieldforge.risk.duration import compute_duration
-from yieldforge.risk.convexity import compute_convexity
 
 spec = BondSpec(
     face_value=Decimal("1000"),
@@ -80,20 +75,23 @@ ctx = ValuationContext(
     yield_value=Decimal("0.045"),
     compounding_frequency=2,
 )
-flows = build_schedule(spec)
-ai    = compute_accrued(spec, ctx.settlement_date)
-dp, cp = yield_to_price(flows, ctx.settlement_date, ctx, spec.day_count,
-                         ai.accrued_interest)
-dur   = compute_duration(flows, ctx.settlement_date, ctx, spec.day_count)
-cx    = compute_convexity(flows, ctx.settlement_date, ctx, spec.day_count)
 
-print(f"Dirty price:        {dp:.4f}")
-print(f"Clean price:        {cp:.4f}")
-print(f"Accrued interest:   {ai.accrued_interest:.4f}")
+# The facade derives every day-count parameter from the spec.
+r = price(spec, ctx)
+print(f"Dirty price:        {r.dirty_price:.4f}")
+print(f"Clean price:        {r.clean_price:.4f}")
+print(f"Accrued interest:   {r.accrued.accrued_interest:.4f}")
+
+ytm = solve_yield(spec, ctx, target_clean=r.clean_price)
+print(f"YTM:                {ytm:.6%}")
+
+dur, cx, dp = risk_measures(spec, ctx)
 print(f"Modified duration:  {dur.modified_duration:.4f} years")
 print(f"DV01 (per 100):     {dur.dv01_per_100_face:.6f}")
 print(f"Convexity:          {cx.convexity:.4f}")
 ```
+
+The low-level functions (`dirty_price`, `compute_duration`, ...) remain available, but for ACT/ACT ICMA they require `coupon_frequency`, `issue_date` and `first_ref_period` to be wired by hand. The facade is the intended entry point and the batch path for repricing.
 
 ## Design Decisions
 
